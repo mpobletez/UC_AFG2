@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+.venv/
+resultados/
+*.joblib
+AFG1_datos_modelado.csv

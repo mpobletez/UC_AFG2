@@ -1,0 +1,64 @@
+{
+  "datos_excel": "AFG1_ACTUALIZADO_CLIMA_NASA_VALIDADO.xlsx",
+  "hoja_excel": "INE_CONAF_NASA",
+  "salida": "resultados",
+  "objetivo": "ocurrencia_incendio",
+  "variables_climaticas": [
+    "E10000001_Temperatura_maxima_absoluta",
+    "E10000002_Temperatura_minima_absoluta",
+    "E10000003_Temperatura_media",
+    "E10000004_Temperatura_maxima_media",
+    "E10000005_Temperatura_minima_media",
+    "E10000006_Humedad_relativa_media",
+    "E10000007_Radiacion_global_media__Wh_m",
+    "E20105001_Cantidad_de_agua_caida"
+  ],
+  "incluir_estacionalidad": true,
+  "incluir_comuna": false,
+  "imputacion_numerica": "median",
+  "seleccion_k": 0,
+  "modelos": [
+    "baseline",
+    "logistica",
+    "random_forest",
+    "xgboost"
+  ],
+  "grid_logistica_C": [
+    0.1,
+    1.0
+  ],
+  "grid_rf_arboles": [
+    100,
+    200
+  ],
+  "grid_rf_profundidad": [
+    3,
+    6
+  ],
+  "grid_rf_hojas": [
+    2
+  ],
+  "grid_xgb_arboles": [
+    100,
+    200
+  ],
+  "grid_xgb_profundidad": [
+    2,
+    3
+  ],
+  "grid_xgb_aprendizaje": [
+    0.05
+  ],
+  "xgb_peso_positivo": 30,
+  "umbral": 0.5,
+  "semilla": 42,
+  "particion": {
+    "train_pct": 70,
+    "test_pct": 30
+  },
+  "validacion": {
+    "n_splits": 4,
+    "inicial_train_pct": 50,
+    "metodo": "expanding_meses"
+  }
+}
