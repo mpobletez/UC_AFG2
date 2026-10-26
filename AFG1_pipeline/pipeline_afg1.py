@@ -6,6 +6,7 @@ Lee directamente el libro Excel original desde la hoja configurable, sin CSV int
 """
 from __future__ import annotations
 import argparse, json, logging, warnings
+
 from pathlib import Path
 import numpy as np
 import pandas as pd
