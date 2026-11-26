@@ -14,7 +14,7 @@
     "E20105001_Cantidad_de_agua_caida"
   ],
   "incluir_estacionalidad": true,
-  "incluir_comuna": false,
+  "incluir_comuna": true,
   "imputacion_numerica": "median",
   "seleccion_k": 0,
   "modelos": [
@@ -24,8 +24,7 @@
     "xgboost"
   ],
   "grid_logistica_C": [
-    0.1,
-    1.0
+    0.1
   ],
   "grid_rf_arboles": [
     100,
