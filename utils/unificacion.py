@@ -893,17 +893,10 @@ def main():
     ap.add_argument("--aire", type=Path, default=bds / "dimensión-aire---factor-estado.xlsx")
     ap.add_argument("--agua", type=Path, default=bds / "dimensión-agua---factor-estado.xlsx")
     ap.add_argument("--tierras", type=Path, default=bds / "dimensión-tierras-y-suelos---factor-estado.xlsx")
-    ap.add_argument("--conaf", type=Path)
+    ap.add_argument("--conaf", type=Path, default=bds / "3.- Ocurrencia y Daño de Incendios de Magnitud, 1985 - 2024_octubre.xls")
     ap.add_argument("--salida", type=Path, default=Path("AFG1_INE_LEFT_JOIN_CONAF_3_ESTADO_1985_2024.xlsx"))
     args = ap.parse_args()
 
-    if args.conaf is None:
-        candidates = sorted(p for p in bds.glob("*") if p.is_file()
-                            and norm_text(p.name).startswith("3.- ocurrencia y dano de incendios de magnitud, 1985")
-                            and p.suffix.lower() in (".xlsx", ".xlsm"))
-        if len(candidates) != 1:
-            ap.error(f"Se esperaba un único archivo CONAF en {bds}; encontrados: {len(candidates)}. Usa --conaf.")
-        args.conaf = candidates[0]
     for path in (args.aire, args.agua, args.tierras, args.conaf):
         if not path.is_file():
             ap.error(f"Archivo de entrada no encontrado: {path}")
