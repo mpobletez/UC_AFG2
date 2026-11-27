@@ -167,7 +167,7 @@ def sha256_file(path):
     return h.hexdigest()
 
 
-def construir_base(aire_path, agua_path, tierras_path, conaf_path):
+def construir_base(aire_path, agua_path, tierras_path, conaf_path, agua_respuesta_path):
     digest = sha256_file(conaf_path)
     if digest != CONAF_SHA256:
         raise ValueError(
@@ -564,6 +564,40 @@ def construir_base(aire_path, agua_path, tierras_path, conaf_path):
     print(f"Llaves INE con valores directos: {initial_keys}; "
           f"recuperadas por cobertura explicita INE: {len(base_keys) - initial_keys}")
 
+    # Agua - Respuesta: fuente exclusiva de cobertura territorial anual.
+    # No incorpora predictores adicionales ni utiliza CONAF para seleccionar comunas.
+    respuesta = SimpleXlsx(agua_respuesta_path)
+    respuesta_keys = set()
+    try:
+        for code, _ in index_vars_local(respuesta):
+            rows = respuesta.rows(code)
+            header = next(rows, [])
+            nh = [norm_text(x) for x in header]
+            if "rpc" not in nh or "ano" not in nh or "valor" not in nh:
+                continue
+            yi, ri, vi = nh.index("ano"), nh.index("rpc"), nh.index("valor")
+            for row in rows:
+                if len(row) <= max(yi, ri, vi):
+                    continue
+                y = int_safe(row[yi])
+                rpc = code5(row[ri])
+                value = num(row[vi])
+                if y is None or not 1985 <= y <= 2024 or rpc not in rpc_map:
+                    continue
+                if value is None or not math.isfinite(value):
+                    continue
+                reg, com = rpc_map[rpc]
+                if not reg or not com:
+                    continue
+                respuesta_keys.update((y, m, reg, com) for m in range(1, 13))
+    finally:
+        respuesta.close()
+    if not respuesta_keys:
+        raise ValueError("Agua - Respuesta no contiene llaves comunales validas")
+    added = len(respuesta_keys - base_keys)
+    base_keys.update(respuesta_keys)
+    print(f"Llaves Agua - Respuesta: {len(respuesta_keys)}; nuevas: {added}; total INE: {len(base_keys)}")
+
     for y, m, reg, com in base_keys:
         d = monthly_values[(y, m, reg, com)]
         ym = y * 12 + m
@@ -879,6 +913,7 @@ def generar_salida(state, output):
         [6, "INE es la tabla maestra y CONAF se agrega por año+mes+región+comuna mediante LEFT JOIN."],
         [7, "ocurrencia_incendio=TRUE si cantidad_incendios>0; si no, FALSE y 0."],
         [8, "No se asignan comunas por similitud de nombre ni por coordenadas sin una DPA oficial."],
+        [9, "Agua - Respuesta aporta exclusivamente cobertura comuna-año mediante RPC explícito y valor observado; se replica a 12 meses, sin añadir predictores."],
     ]
 
     rpc_rows = [["RPC", "region", "comuna"]] + [
@@ -920,17 +955,18 @@ def main():
     ap.add_argument("--agua", type=Path, default=bds / "dimensión-agua---factor-estado.xlsx")
     ap.add_argument("--tierras", type=Path, default=bds / "dimensión-tierras-y-suelos---factor-estado.xlsx")
     ap.add_argument("--conaf", type=Path, default=bds / "3.- Ocurrencia y Daño de Incendios de Magnitud, 1985 - 2024_octubre.xls")
+    ap.add_argument("--agua-respuesta", type=Path, default=bds / "dimensión-agua---factor-respuesta (1).xlsx")
     ap.add_argument("--salida", type=Path, default=Path("AFG1_INE_LEFT_JOIN_CONAF_3_ESTADO_1985_2024.xlsx"))
     args = ap.parse_args()
 
-    for path in (args.aire, args.agua, args.tierras, args.conaf):
+    for path in (args.aire, args.agua, args.tierras, args.conaf, args.agua_respuesta):
         if not path.is_file():
             raise FileNotFoundError(f"Archivo de entrada no encontrado: {path}")
     if args.salida.name != str(args.salida) or args.salida.suffix.lower() != ".xlsx":
         ap.error("--salida debe ser un nombre de archivo .xlsx, sin directorios")
     output_dir.mkdir(parents=True, exist_ok=True)
     output = output_dir / args.salida
-    state = construir_base(args.aire, args.agua, args.tierras, args.conaf)
+    state = construir_base(args.aire, args.agua, args.tierras, args.conaf, args.agua_respuesta)
     temporary = output.with_name(output.stem + ".tmp.xlsx")
     try:
         stats = generar_salida(state, temporary)
