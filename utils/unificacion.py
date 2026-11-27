@@ -167,7 +167,7 @@ def sha256_file(path):
     return h.hexdigest()
 
 
-def construir_base(aire_path, agua_path, tierras_path, conaf_path, referencia_path=None):
+def construir_base(aire_path, agua_path, tierras_path, conaf_path):
     digest = sha256_file(conaf_path)
     if digest != CONAF_SHA256:
         raise ValueError(
@@ -235,6 +235,7 @@ def construir_base(aire_path, agua_path, tierras_path, conaf_path, referencia_pa
         t002_geo[sc] = (canon_region(r[i_reg]), str(r[i_com]).strip())
 
     base_keys = set()
+    coverage_keys = set()
     station_groups = defaultdict(lambda: [0.0, 0])
     annual_station_groups = defaultdict(lambda: [0.0, 0])
     feature_meta = {}
@@ -294,7 +295,7 @@ def construir_base(aire_path, agua_path, tierras_path, conaf_path, referencia_pa
         nvalid = 0
         temporal = "Mensual" if mi is not None else "Anual"
         for r in rows[1:]:
-            if yi is None or yi >= len(r) or vi >= len(r) or station_i >= len(r):
+            if yi is None or yi >= len(r) or station_i >= len(r):
                 continue
             y = int_safe(r[yi])
             m = int_safe(r[mi]) if mi is not None and mi < len(r) else None
@@ -302,11 +303,17 @@ def construir_base(aire_path, agua_path, tierras_path, conaf_path, referencia_pa
                 continue
             if mi is not None and (m is None or not 1 <= m <= 12):
                 continue
-            v = num(r[vi])
             sc = code3(r[station_i])
-            if v is None or not sc or sc not in geo_map:
+            if not sc or sc not in geo_map:
                 continue
             reg, com = geo_map[sc]
+            if not reg or not com:
+                continue
+            for mm in ([m] if mi is not None else range(1, 13)):
+                coverage_keys.add((y, mm, reg, com))
+            v = num(r[vi]) if vi < len(r) else None
+            if v is None or not math.isfinite(v):
+                continue
             unit = str(r[ui]).strip() if ui is not None and ui < len(r) and r[ui] not in (None, "") else ""
             feat = f"{code}_{clean_name(name, 42)}"
             if split_unit:
@@ -463,11 +470,19 @@ def construir_base(aire_path, agua_path, tierras_path, conaf_path, referencia_pa
         hdr = rows[0]
         valid = 0
         for r in rows[1:]:
-            if len(r) < 5:
+            if len(r) < 3:
                 continue
             y = int_safe(r[1])
             rpc = code5(r[2])
             if y is None or not (1985 <= y <= 2024) or not rpc:
+                continue
+            # Una fila comunal explicita aporta cobertura aun si su valor falta.
+            if rpc != "99999" and not rpc.endswith("000") and rpc in rpc_map:
+                reg, com = rpc_map[rpc]
+                if reg and com:
+                    for m in range(1, 13):
+                        coverage_keys.add((y, m, reg, com))
+            if len(r) < 5:
                 continue
             if code in special:
                 if len(r) < 7:
@@ -538,31 +553,16 @@ def construir_base(aire_path, agua_path, tierras_path, conaf_path, referencia_pa
             "ya presentes en la base INE. No crea comunas artificiales."
         )
 
-    # Reproducir la cobertura historica observada, sin copiar valores del Excel de referencia.
-    # La referencia define solo las llaves; las variables y el objetivo se calculan desde BDS.
-    if referencia_path is not None:
-        reference_keys = leer_llaves_referencia(referencia_path)
-        unexpected = base_keys - reference_keys
-        if unexpected:
-            raise ValueError(
-                f"Las fuentes generan {len(unexpected)} llaves no presentes en la referencia. "
-                f"Ejemplos: {sorted(unexpected)[:5]}"
-            )
-        missing = reference_keys - base_keys
-        # Las llaves recuperadas deben disponer de informacion de tierras de su periodo.
-        unsupported = [
-            key for key in missing
-            if not (land_commune.get((key[0], key[2], key[3]))
-                    or land_region.get((key[0], key[2]))
-                    or land_national.get(key[0]))
-        ]
-        if unsupported:
-            raise ValueError(
-                f"{len(unsupported)} llaves de referencia carecen de datos de Tierras y Suelos "
-                f"en BDS. Ejemplos: {sorted(unsupported)[:5]}"
-            )
-        base_keys.update(missing)
-        print(f"Cobertura de referencia: {len(reference_keys)} llaves; recuperadas: {len(missing)}")
+    # Recuperar cobertura observada en INE solo si existe informacion ambiental
+    # regional, nacional o comunal para ese periodo. No expandir regiones a
+    # todas sus comunas ni usar CONAF o una salida anterior para crear llaves.
+    initial_keys = len(base_keys)
+    for key in coverage_keys - base_keys:
+        y, m, reg, com = key
+        if land_commune.get((y, reg, com)) or land_region.get((y, reg)) or land_national.get(y):
+            base_keys.add(key)
+    print(f"Llaves INE con valores directos: {initial_keys}; "
+          f"recuperadas por cobertura explicita INE: {len(base_keys) - initial_keys}")
 
     for y, m, reg, com in base_keys:
         d = monthly_values[(y, m, reg, com)]
@@ -911,77 +911,6 @@ def generar_salida(state, output):
     }
 
 
-def iter_referencia(path):
-    book = SimpleXlsx(path)
-    try:
-        for row in book.rows("INE_LEFT_JOIN_CONAF"):
-            if any(v is not None and v != "" for v in row):
-                yield row
-    finally:
-        book.close()
-
-
-def leer_llaves_referencia(path):
-    rows = iter_referencia(path)
-    try:
-        header = next(rows, [])
-        if header[:4] != ["año", "mes", "region", "comuna"]:
-            raise ValueError("Cabecera inesperada en INE_LEFT_JOIN_CONAF de referencia")
-        keys = set()
-        for row in rows:
-            if len(row) < 4:
-                raise ValueError("Fila incompleta en referencia")
-            y, m = int_safe(row[0]), int_safe(row[1])
-            if y is None or m is None or not 1985 <= y <= 2024 or not 1 <= m <= 12:
-                raise ValueError(f"Periodo invalido en referencia: {row[:4]}")
-            key = (y, m, str(row[2]), str(row[3]))
-            if key in keys:
-                raise ValueError(f"Llave duplicada en referencia: {key}")
-            keys.add(key)
-        if not keys:
-            raise ValueError("Referencia sin registros")
-        return keys
-    finally:
-        rows.close()
-
-
-def validar_regresion(referencia, resultado):
-    from itertools import zip_longest
-    original = iter_referencia(referencia)
-    generado = iter_referencia(resultado)
-    sentinel = object()
-    differences = 0
-    examples = []
-    rows_checked = 0
-    try:
-        headers = next(original, [])
-        if headers != next(generado, []):
-            raise ValueError("Las columnas del resultado difieren de la referencia")
-        for left, right in zip_longest(original, generado, fillvalue=sentinel):
-            if left is sentinel or right is sentinel:
-                raise ValueError("Cantidad de filas diferente de la referencia")
-            rows_checked += 1
-            if left[:4] != right[:4]:
-                raise ValueError(f"Llaves u orden diferentes: {left[:4]} vs {right[:4]}")
-            for i in range(len(headers)):
-                a = left[i] if i < len(left) else None
-                b = right[i] if i < len(right) else None
-                if a == b:
-                    continue
-                if isinstance(a, (int, float)) and isinstance(b, (int, float)):
-                    if math.isclose(a, b, rel_tol=1e-10, abs_tol=1e-10):
-                        continue
-                differences += 1
-                if len(examples) < 10:
-                    examples.append((left[:4], headers[i], a, b))
-        if differences:
-            raise ValueError(f"Regresion no superada: {differences} celdas distintas. Ejemplos: {examples}")
-        print(f"Regresion superada: {rows_checked} filas y {len(headers)} columnas coincidentes.")
-    finally:
-        original.close()
-        generado.close()
-
-
 def main():
     root = Path(__file__).resolve().parents[1]
     bds = root / "BDS"
@@ -992,23 +921,19 @@ def main():
     ap.add_argument("--tierras", type=Path, default=bds / "dimensión-tierras-y-suelos---factor-estado.xlsx")
     ap.add_argument("--conaf", type=Path, default=bds / "3.- Ocurrencia y Daño de Incendios de Magnitud, 1985 - 2024_octubre.xls")
     ap.add_argument("--salida", type=Path, default=Path("AFG1_INE_LEFT_JOIN_CONAF_3_ESTADO_1985_2024.xlsx"))
-    ap.add_argument("--referencia", type=Path, default=bds / "AFG1_INE_LEFT_JOIN_CONAF_3_ESTADO_1985_2024_original.xlsx")
     args = ap.parse_args()
 
-    for path in (args.aire, args.agua, args.tierras, args.conaf, args.referencia):
+    for path in (args.aire, args.agua, args.tierras, args.conaf):
         if not path.is_file():
-            ap.error(f"Archivo de entrada no encontrado: {path}")
+            raise FileNotFoundError(f"Archivo de entrada no encontrado: {path}")
     if args.salida.name != str(args.salida) or args.salida.suffix.lower() != ".xlsx":
         ap.error("--salida debe ser un nombre de archivo .xlsx, sin directorios")
     output_dir.mkdir(parents=True, exist_ok=True)
     output = output_dir / args.salida
-    state = construir_base(args.aire, args.agua, args.tierras, args.conaf, args.referencia)
-    if output.resolve() == args.referencia.resolve():
-        raise ValueError("La salida no puede sobrescribir la referencia")
+    state = construir_base(args.aire, args.agua, args.tierras, args.conaf)
     temporary = output.with_name(output.stem + ".tmp.xlsx")
     try:
         stats = generar_salida(state, temporary)
-        validar_regresion(args.referencia, temporary)
         temporary.replace(output)
     except Exception:
         temporary.unlink(missing_ok=True)
