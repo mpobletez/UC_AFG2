@@ -49,7 +49,7 @@
     0.05
   ],
   "xgb_peso_positivo": 30,
-  "umbral": 0.5,
+  "umbral": 0.675,
   "semilla": 42,
   "particion": {
     "train_pct": 70,
