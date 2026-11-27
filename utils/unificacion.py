@@ -946,7 +946,7 @@ def generar_salida(state, output):
     }
 
 
-def main():
+def main(argv=None):
     root = Path(__file__).resolve().parents[1]
     bds = root / "BDS"
     output_dir = root / "unificado"
@@ -957,7 +957,7 @@ def main():
     ap.add_argument("--conaf", type=Path, default=bds / "3.- Ocurrencia y Daño de Incendios de Magnitud, 1985 - 2024_octubre.xls")
     ap.add_argument("--agua-respuesta", type=Path, default=bds / "dimensión-agua---factor-respuesta (1).xlsx")
     ap.add_argument("--salida", type=Path, default=Path("AFG1_INE_LEFT_JOIN_CONAF_3_ESTADO_1985_2024.xlsx"))
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
 
     for path in (args.aire, args.agua, args.tierras, args.conaf, args.agua_respuesta):
         if not path.is_file():

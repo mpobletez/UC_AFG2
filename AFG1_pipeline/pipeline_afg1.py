@@ -443,8 +443,8 @@ def graficos_resultados_negocio(salida, df_resultados):
     fig.savefig(salida / '05_metricas_clave_comparacion.png', dpi=150)
     plt.show()
 
-def main():
-    ap=argparse.ArgumentParser();ap.add_argument('--config',default='configuracion.json');args=ap.parse_args()
+def main(argv=None):
+    ap=argparse.ArgumentParser();ap.add_argument('--config',default=str(Path(__file__).resolve().parent / 'configuracion.json'));args=ap.parse_args(argv)
     cfg=leer_config(args.config);salida=resolver(cfg,cfg['salida']);configurar_logger(salida)
     LOG.info('Inicio pipeline AFG1; TEST ha sido abstraído y guardado para pruebas futuras.')
     
