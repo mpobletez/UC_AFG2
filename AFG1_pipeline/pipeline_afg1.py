@@ -127,68 +127,57 @@ def cargar_preparar(cfg, salida):
     test.to_csv(ruta_test, index=False)
     LOG.info(f"¡Atención! Datos de TEST aislados y exportados a {ruta_test}. No intervendrán más.")
 
-    # =========================================================================
-    # 2. VALIDACIÓN Y CORRECCIÓN DE TIPOS (SOLO EN TRAIN)
-    # =========================================================================
-    LOG.info("Iniciando auditoría y limpieza dinámica sobre TRAIN... Columnas iniciales: %d", len(train.columns))
-    cols_excluir = ['año', 'mes', 'comuna', 'fecha', 'region', cfg['objetivo']]
-    cols_texto = train.select_dtypes(include=['object']).columns.tolist()
-    
-    columnas_corregidas = 0
-    for col in cols_texto:
-        if col not in cols_excluir:
-            train[col] = train[col].astype(str).str.replace(',', '.', regex=False).str.strip()
-            train[col] = pd.to_numeric(train[col], errors='coerce')
-            columnas_corregidas += 1
-            
-    LOG.info(f"Se corrigieron tipos de datos de {columnas_corregidas} variables a numérico.")
+    # Predictores fijados a priori para reproducir el experimento ganador.
+    # No se elimina ninguna variable según estadísticas del TRAIN completo.
+    clim = list(cfg['variables_climaticas'])
+    if len(clim) != 8 or len(set(clim)) != 8 or any(c not in train for c in clim):
+        raise ValueError('Se requieren las ocho variables climáticas configuradas')
+    if train.duplicated(['comuna', 'fecha']).any():
+        raise ValueError('Llaves duplicadas comuna-mes en TRAIN')
+    if not train[cfg['objetivo']].isin([0, 1]).all():
+        raise ValueError('Target no binario en TRAIN')
 
-    # =========================================================================
-    # 3. ELIMINACIÓN DE 100% NULOS Y VARIANZA CERO
-    # =========================================================================
-    # Nulos
-    nulos_por_col = train.isnull().mean()
-    cols_100_nulos = nulos_por_col[nulos_por_col == 1.0].index.tolist()
-    train = train.drop(columns=cols_100_nulos)
-    LOG.info("Limpieza: %d columnas eliminadas por 100%% de nulos.", len(cols_100_nulos))
-    
-    # Varianza cero (constantes)
-    unicos = train.nunique(dropna=False)
-    cols_constantes = unicos[unicos <= 1].index.tolist()
-    cols_borrar_constantes = [c for c in cols_constantes if c not in cols_excluir]
-    train = train.drop(columns=cols_borrar_constantes)
-    LOG.info("Limpieza: %d columnas eliminadas por varianza cero.", len(cols_borrar_constantes))
-    LOG.info("Limpieza finalizada. Columnas totales al finalizar la limpieza: %d", len(train.columns))
-    
-    # Guardar estas reglas para aplicarlas al Test en el futuro
+    LOG.info('Auditoría y limpieza: conversión numérica de ocho variables climáticas; sin selección global.')
+    for c in clim:
+        train[c] = pd.to_numeric(train[c].astype(str).str.replace(',', '.', regex=False), errors='coerce')
+
+    # Conservar contrato de salida: no se aplican descartes aprendidos globalmente.
+    cols_100_nulos, cols_borrar_constantes = [], []
     diccionario_limpieza = {
         'columnas_100_nulos': cols_100_nulos,
-        'columnas_sin_varianza': cols_borrar_constantes
+        'columnas_sin_varianza': cols_borrar_constantes,
+        'modo': 'predictores_climaticos_fijos_sin_descartes_globales'
     }
     (salida/'reglas_limpieza_features.json').write_text(json.dumps(diccionario_limpieza, ensure_ascii=False, indent=2), encoding='utf-8')
 
-    # =========================================================================
-    # 4. INGENIERÍA DE CARACTERÍSTICAS (Rezagos dinámicos)
-    # =========================================================================
-    # Tomamos todas las variables numéricas que sobrevivieron a la limpieza
-    features_base = [c for c in train.columns if c not in cols_excluir and pd.api.types.is_numeric_dtype(train[c])]
-    
-    temporal = train.groupby('comuna')['fecha'].shift(1)
-    adyacente = (train['fecha'].dt.to_period('M') - temporal.dt.to_period('M')).apply(lambda x: x.n if pd.notna(x) else -1).eq(1)
-    
-    features = []
-    for c in features_base:
-        nombre = c + '_lag1'
-        train[nombre] = train[c].groupby(train['comuna']).shift(1).where(adyacente)
-        features.append(nombre)
-        
-    if cfg.get('incluir_estacionalidad', True):
-        train['mes_seno'] = np.sin(2 * np.pi * train.mes / 12)
-        train['mes_coseno'] = np.cos(2 * np.pi * train.mes / 12)
-        features += ['mes_seno', 'mes_coseno']
-        
-    categorias = ['comuna'] if cfg.get('incluir_comuna', False) else []
-    
+    # Completar meses calendario por comuna, sin usar TEST ni el clima del mes objetivo.
+    panel = train.set_index(['comuna', 'fecha']).sort_index()
+    bloques = []
+    for comuna, g in panel.groupby(level=0):
+        sub = g.droplevel(0)[clim]
+        fechas = pd.date_range(sub.index.min(), sub.index.max(), freq='MS')
+        sub = sub.reindex(fechas)
+        sub['comuna'], sub['fecha'] = comuna, fechas
+        bloques.append(sub)
+    full = pd.concat(bloques, ignore_index=True).set_index(['comuna', 'fecha'])
+    derivadas = {}
+    for c in clim:
+        vals = full[c]
+        for lag in (1, 2, 3):
+            derivadas[f'{c}_lag{lag}'] = vals.groupby(level=0).shift(lag)
+        derivadas[f'{c}_mean3'] = derivadas[f'{c}_lag1'].groupby(level=0).transform(
+            lambda x: x.rolling(3, min_periods=3).mean())
+    derivadas['mes_seno'] = np.sin(2*np.pi*full.index.get_level_values('fecha').month/12)
+    derivadas['mes_coseno'] = np.cos(2*np.pi*full.index.get_level_values('fecha').month/12)
+    historico = pd.DataFrame(derivadas, index=full.index).reset_index()
+    features = [f'{c}_lag{lag}' for c in clim for lag in (1, 2, 3)]
+    features += [f'{c}_mean3' for c in clim]
+    features += ['mes_seno', 'mes_coseno']
+    train = train.merge(historico[['comuna', 'fecha'] + features],
+                        on=['comuna', 'fecha'], how='left', sort=False, validate='one_to_one')
+    categorias = ['comuna']
+    LOG.info('Ingeniería experimental: %d variables numéricas + comuna; lag1/2/3, media3 previa y estacionalidad.', len(features))
+
     info = {
             'particion': particion_info, 
             'filas_train': len(train), 
@@ -204,13 +193,12 @@ def cargar_preparar(cfg, salida):
 
 def crear_pipeline(nombre,nums,cats,cfg,parametros=None):
     # AQUÍ ESTÁ EL CAMBIO: Se usa RobustScaler en lugar de StandardScaler para manejar los outliers
-    pnum=Pipeline([('imputar',SimpleImputer(strategy=cfg['imputacion_numerica'],add_indicator=True,keep_empty_features=True)),
+    pnum=Pipeline([('imputar',SimpleImputer(strategy='median',add_indicator=False,keep_empty_features=True)),
                    ('escalar',RobustScaler())])
     
     pasos=[('num',pnum,nums)]
     if cats:
-        pcat=Pipeline([('imputar',SimpleImputer(strategy='most_frequent')),
-                        ('codificar',OneHotEncoder(handle_unknown='ignore'))])
+        pcat=OneHotEncoder(handle_unknown='ignore', sparse_output=False)
         pasos.append(('cat',pcat,cats))
         
     transformar=ColumnTransformer(pasos,remainder='drop',sparse_threshold=0)
@@ -225,8 +213,7 @@ def crear_pipeline(nombre,nums,cats,cfg,parametros=None):
     else: raise ValueError(nombre)
     
     etapas=[('preprocesar',transformar)]
-    if cfg.get('seleccion_k',0)>0 and nombre!='baseline':
-        etapas.append(('seleccionar',SelectKBest(score_func=f_classif,k=cfg['seleccion_k'])))
+    # Conjunto fijo: no aplicar selección supervisada ni SelectKBest.
     etapas.append(('modelo',clas))
     
     pipe=Pipeline(etapas)
@@ -312,14 +299,14 @@ def seleccionar_y_reportar_features(train, features, objetivo, salida):
     import pandas as pd
     
     LOG.info("="*60)
-    LOG.info("INICIANDO COMITÉ DE SELECCIÓN DE VARIABLES (FILTRO + EMBEBIDO)")
+    LOG.info("REPORTE DESCRIPTIVO POST-CV (ANOVA + RF; SIN ELIMINACIÓN)")
     LOG.info("="*60)
     
     # 1. Preparar datos temporales para el análisis (Imputar y Escalar)
     X = train[features].copy()
     y = train[objetivo]
     
-    X_imputado = SimpleImputer(strategy='median').fit_transform(X)
+    X_imputado = SimpleImputer(strategy='median',keep_empty_features=True).fit_transform(X)
     X_escalado = RobustScaler().fit_transform(X_imputado)
     
     # 2. Método de Filtro (ANOVA)
@@ -344,11 +331,9 @@ def seleccionar_y_reportar_features(train, features, objetivo, salida):
     # 5. CRITERIO DE ELIMINACIÓN: 
     # Se elimina si el P-Value > 0.05 (sin significancia estadística) 
     # Y ADEMÁS su importancia en el Random Forest es menor a 0.005 (prácticamente nula)
-    df_metricas['Decision'] = df_metricas.apply(
-        lambda row: 'ELIMINADA' if (row['P_Value'] > 0.05 and row['Importancia_RF'] < 0.005) else 'CONSERVADA',
-        axis=1
-    )
-    
+    # Informe descriptivo post-CV; no altera los predictores del modelo.
+    df_metricas['Decision'] = 'CONSERVADA'
+
     eliminadas = df_metricas[df_metricas['Decision'] == 'ELIMINADA']
     conservadas = df_metricas[df_metricas['Decision'] == 'CONSERVADA']
     
@@ -411,7 +396,7 @@ def graficos_resultados_negocio(salida, df_resultados):
             
     fig.tight_layout()
     fig.savefig(salida / '04_tp_vs_fn_porcentaje.png', dpi=150)
-    plt.show()
+    plt.close(fig)
 
     # ---------------------------------------------------------
     # GRÁFICO 2: COMPARACIÓN DE MÉTRICAS CLAVE
@@ -441,22 +426,18 @@ def graficos_resultados_negocio(salida, df_resultados):
         
     fig.tight_layout()
     fig.savefig(salida / '05_metricas_clave_comparacion.png', dpi=150)
-    plt.show()
+    plt.close(fig)
 
 def main(argv=None):
     ap=argparse.ArgumentParser();ap.add_argument('--config',default=str(Path(__file__).resolve().parent / 'configuracion.json'));args=ap.parse_args(argv)
     cfg=leer_config(args.config);salida=resolver(cfg,cfg['salida']);configurar_logger(salida)
-    LOG.info('Inicio pipeline AFG1; TEST ha sido abstraído y guardado para pruebas futuras.')
+    LOG.info('Inicio pipeline AFG1 experimental; TEST aislado. Predictores fijos clima_lag123_media3 + comuna; logística C=0.1, mediana sin indicadores, RobustScaler.')
     
     # 1. Cargar y preparar datos (Train aislado y variables iniciales)
     train, nums, cats, info = cargar_preparar(cfg,salida)
     LOG.info('Set de entrenamiento activo: TRAIN=%d (+%d positivos)',info['filas_train'],info['positivos_train'])
     
-    # 2. Selección Inteligente de Variables (Comité Filtro + Embebido)
-    features_numericas_limpias = seleccionar_y_reportar_features(train, nums, cfg['objetivo'], salida)
-    
-    # Actualizamos las listas de variables: solo las que pasaron el filtro irán al modelo
-    nums = features_numericas_limpias
+    # 2. Variables fijadas por el experimento; informe ANOVA/RF después de CV.
     features = nums + cats
     objetivo = cfg['objetivo']
     
@@ -467,7 +448,7 @@ def main(argv=None):
     modelos = cfg['modelos']
     grids = {
         'baseline':[{}],
-        'logistica':[{'modelo__C':v} for v in cfg['grid_logistica_C']],
+        'logistica':[{'modelo__C':0.1}],
         'random_forest':list(ParameterGrid({'modelo__n_estimators':cfg['grid_rf_arboles'],
                                             'modelo__max_depth':cfg['grid_rf_profundidad'],
                                             'modelo__min_samples_leaf':cfg['grid_rf_hojas']})),
@@ -550,12 +531,12 @@ def main(argv=None):
     LOG.info("\n" + "="*80)
     LOG.info("TABLA 1: RESULTADOS MATRIZ DE CONFUSIÓN POR MODELO")
     LOG.info("="*80)
-    print(tabla_cm.to_string(index=False))
+    LOG.info('\n%s', tabla_cm.to_string(index=False))
     
     LOG.info("\n" + "="*80)
     LOG.info("TABLA 2: MÉTRICAS GLOBALES POR MODELO (Ordenado por PR-AUC)")
     LOG.info("="*80)
-    print(tabla_metricas.to_string(index=False))
+    LOG.info('\n%s', tabla_metricas.to_string(index=False))
     LOG.info("="*80 + "\n")
     
 # Exportar resultados (incluyendo el detalle completo)
@@ -574,7 +555,10 @@ def main(argv=None):
     ganador = str(candidatos.iloc[0]['modelo'])
     LOG.info('Ganador por PR-AUC CV (no baseline): %s', ganador)
     
-    # Entrenar modelo final ganador con toda la data de TRAIN y variables limpias
+    # Reporte de relevancia descriptivo: nunca se utiliza para elegir predictores o parámetros.
+    seleccionar_y_reportar_features(train, nums, objetivo, salida)
+    
+    # Entrenar modelo final ganador con toda la data de TRAIN y variables fijas
     pipe = crear_pipeline(ganador, nums, cats, cfg, parametros_elegidos[ganador])
     pipe.fit(train[features], train[objetivo])
     
