@@ -4,6 +4,7 @@ import openpyxl
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 from openpyxl.utils import get_column_letter
 import time
+from pathlib import Path
 
 def descargar_todas_variables_nasa_valparaiso(inicio,fin):
     # Listado completo de las 38 comunas de la Región de Valparaíso
@@ -77,7 +78,7 @@ def descargar_todas_variables_nasa_valparaiso(inicio,fin):
         }
         
         try:
-            response = requests.get(url, params=query_params)
+            response = requests.get(url, params=query_params, timeout=120)
             response.raise_for_status()
             data = response.json()
             
@@ -120,11 +121,17 @@ def descargar_todas_variables_nasa_valparaiso(inicio,fin):
             time.sleep(0.5)
             
         except requests.exceptions.RequestException as e:
-            print(f"Error al conectar con la API para {comuna}: {e}")
+            raise RuntimeError(f"Error al conectar con la API para {comuna}: {e}") from e
 
     # Consolidar en un DataFrame
     df = pd.DataFrame(todos_los_datos)
-    nombre_excel = "clima_valparaiso_variables_nasa_completas.xlsx"
+    if df.empty:
+        raise ValueError("NASA no devolvió observaciones")
+    esperadas = pd.date_range(pd.to_datetime(inicio, format="%Y%m%d"), pd.to_datetime(fin, format="%Y%m%d"), freq="D")
+    if df.duplicated(["Comuna", "Fecha Completa"]).any() or any(len(g) != len(esperadas) or set(pd.to_datetime(g["Fecha Completa"])) != set(esperadas) for _, g in df.groupby("Comuna")) or df["Comuna"].nunique() != len(comunas_valparaiso_completa):
+        raise ValueError("Descarga NASA incompleta o con fechas duplicadas")
+    nombre_excel = Path(__file__).resolve().parents[1] / "unificado" / "clima_valparaiso_variables_nasa_completas.xlsx"
+    nombre_excel.parent.mkdir(parents=True, exist_ok=True)
     
     # Creación y formateo avanzado del Excel con openpyxl
     wb = openpyxl.Workbook()
@@ -182,5 +189,10 @@ def descargar_todas_variables_nasa_valparaiso(inicio,fin):
         col_letter = get_column_letter(col[0].column)
         ws.column_dimensions[col_letter].width = max(max_len + 4, 15)
         
-    wb.save(nombre_excel)
+    temporal = nombre_excel.with_name(nombre_excel.stem + ".tmp.xlsx")
+    try:
+        wb.save(temporal)
+        temporal.replace(nombre_excel)
+    finally:
+        temporal.unlink(missing_ok=True)
     print(f"¡Proceso finalizado! Archivo guardado como '{nombre_excel}'.")

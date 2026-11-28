@@ -428,8 +428,8 @@ def graficos_resultados_negocio(salida, df_resultados):
     fig.savefig(salida / '05_metricas_clave_comparacion.png', dpi=150)
     plt.close(fig)
 
-def main():
-    ap=argparse.ArgumentParser();ap.add_argument('--config',default='configuracion.json');args=ap.parse_args()
+def main(argv=None):
+    ap=argparse.ArgumentParser();ap.add_argument('--config',default=str(Path(__file__).resolve().parent / 'configuracion.json'));args=ap.parse_args(argv)
     cfg=leer_config(args.config);salida=resolver(cfg,cfg['salida']);configurar_logger(salida)
     LOG.info('Inicio pipeline AFG1 experimental; TEST aislado. Predictores fijos clima_lag123_media3 + comuna; logística C=0.1, mediana sin indicadores, RobustScaler.')
     

@@ -1,5 +1,5 @@
 {
-  "datos_excel": "AFG1_ACTUALIZADO_CLIMA_NASA_VALIDADO.xlsx",
+  "datos_excel": "../unificado/AFG1_ACTUALIZADO_CLIMA_NASA_VALIDADO.xlsx",
   "hoja_excel": "INE_CONAF_NASA",
   "salida": "resultados",
   "objetivo": "ocurrencia_incendio",
