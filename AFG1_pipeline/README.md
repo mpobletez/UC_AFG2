@@ -1,8 +1,16 @@
 # AFG-1 — Predicción de incendios forestales (Valparaíso)
 
+<<<<<<< Updated upstream
 Experimento reproducible de clasificación binaria **comuna-mes**, basado en la metodología de *Clase 2 ¿Cómo elegir modelos?* (Esteban Villalobos, 20-10-2026). Se integraron CONAF, INE y NASA en una base derivada CSV de 2.975 registros, 39 comunas, 2015–2024.
 
 ## Ejecutar
+=======
+Clasificación binaria de ocurrencia de incendios forestales por comuna–mes en Valparaíso, 2015–2024. La preparación de fuentes se realiza por separado mediante las utilidades descritas en el [README principal](../README.md). Este pipeline se encarga del EDA, la preparación analítica y el modelamiento.
+
+## Entrada y ejecución
+
+Desde la raíz del repositorio, ejecutar el EDA y modelamiento sobre la base preparada con:
+>>>>>>> Stashed changes
 
 ```bash
 python -m venv .venv
@@ -11,9 +19,18 @@ pip install -r requirements.txt
 python pipeline_afg1.py --config configuracion.json
 ```
 
+<<<<<<< Updated upstream
 La base `AFG1_datos_modelado.csv` se incluye para reproducibilidad local; `.gitignore` evita subirla accidentalmente a GitHub. Confirmar licencias, permisos y política de publicación antes de versionar datos. El Excel completo original tiene otras hojas descriptivas no incluidas en el CSV.
 
 ## Configuración
+=======
+Para ejecutar el EDA y el modelamiento después de generar la base climática:
+
+```bash
+python -m pip install -r AFG1_pipeline/requirements.txt
+python main.py --config AFG1_pipeline/configuracion.json
+```
+>>>>>>> Stashed changes
 
 Editar **`configuracion.json`**. Campos útiles:
 - `variables_climaticas`: columnas originales que se transformarán a rezagos de un mes por comuna. Evitar variables contemporáneas al evento en una predicción anticipada.
