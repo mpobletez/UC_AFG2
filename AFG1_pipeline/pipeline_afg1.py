@@ -6,11 +6,41 @@ Lee directamente el libro Excel original desde la hoja configurable, sin CSV int
 """
 from __future__ import annotations
 import argparse, json, logging, warnings
-
 from pathlib import Path
+import sys
+import subprocess
+
+
+# --- INICIO INSTALACIÓN AUTOMÁTICA DE LIBRERÍAS ---
+def verificar_e_instalar_librerias():
+    """Verifica si las librerías requeridas están instaladas; si no, las instala usando pip."""
+    # Diccionario con el formato: {'nombre_del_paquete_pip': 'nombre_de_importacion'}
+    librerias_requeridas = {
+        'numpy': 'numpy',
+        'pandas': 'pandas',
+        'matplotlib': 'matplotlib',
+        'scikit-learn': 'sklearn',
+        'xgboost': 'xgboost',
+        'openpyxl': 'openpyxl'  # Sugerido ya que mencionas leer Excel directamente
+    }
+
+    for paquete, modulo in librerias_requeridas.items():
+        try:
+            __import__(modulo)
+        except ImportError:
+            print(f"Librería '{modulo}' no encontrada. Instalando '{paquete}'...")
+            subprocess.check_call([sys.executable, "-m", "pip", "install", paquete])
+            print(f"'{paquete}' instalado correctamente.")
+
+
+# Ejecutar la verificación antes de los imports de terceros
+verificar_e_instalar_librerias()
+# --- FIN INSTALACIÓN AUTOMÁTICA DE LIBRERÍAS ---
+
 import numpy as np
 import pandas as pd
 import matplotlib
+
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 from sklearn.pipeline import Pipeline
