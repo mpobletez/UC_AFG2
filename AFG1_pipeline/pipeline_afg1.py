@@ -191,6 +191,140 @@ def cargar_preparar(cfg, salida):
 
     return train, features, categorias, info
 
+
+def candidatas_anova(train_fold, nums, cfg):
+    """Universo exploratorio INE: mismos rezagos, sin usar filas de validación."""
+    import re
+
+    protegidas = list(nums)
+    fuentes = [c for c in train_fold.columns
+               if re.match(r'^E\d{8}_', c)
+               and c not in cfg['variables_climaticas']
+               and c != cfg['objetivo']
+               and c not in protegidas]
+    # Separar la matriz de auditoría de la matriz original del modelo.
+    X = train_fold[protegidas].copy()
+    if not fuentes:
+        return X
+
+    panel = train_fold.set_index(['comuna', 'fecha']).sort_index()
+    bruto = panel[fuentes].apply(
+        lambda s: pd.to_numeric(s.astype(str).str.replace(',', '.', regex=False), errors='coerce')
+    ).replace([np.inf, -np.inf], np.nan)
+    bloques = []
+    for comuna, g in bruto.groupby(level=0):
+        g = g.droplevel(0)
+        fechas = pd.date_range(g.index.min(), g.index.max(), freq='MS')
+        sub = g.reindex(fechas)
+        derivados = {}
+        for c in fuentes:
+            for lag in (1, 2, 3):
+                derivados[f'candidata__{c}_lag{lag}'] = sub[c].shift(lag)
+            derivados[f'candidata__{c}_mean3'] = sub[c].shift(1).rolling(3, min_periods=3).mean()
+        bloque = pd.DataFrame(derivados, index=fechas)
+        bloque['comuna'], bloque['fecha'] = comuna, fechas
+        bloques.append(bloque.set_index(['comuna', 'fecha']))
+    extras = pd.concat(bloques).reindex(
+        pd.MultiIndex.from_frame(train_fold[['comuna', 'fecha']])
+    )
+    extras.index = train_fold.index
+    return pd.concat([X, extras], axis=1)
+
+
+def seleccionar_mixto(train_fold, nums, cats, cfg, etapa):
+    """Filtro ANOVA exploratorio + contrato de predictores del modelo de referencia.
+
+    El filtro descarta candidatas no protegidas; las que pasan siguen sujetas
+    al criterio de alcance (no se incorporan al modelo congelado).
+    """
+    alpha = 0.05  # Umbral nominal histórico; no se optimiza con la validación.
+    X = candidatas_anova(train_fold, nums, cfg).replace([np.inf, -np.inf], np.nan)
+    y = train_fold[cfg['objetivo']]
+    if set(y.unique()) != {0, 1}:
+        raise ValueError(f'ANOVA requiere ambas clases en entrenamiento: {etapa}')
+    if not X.columns.is_unique:
+        raise ValueError('Nombres duplicados en el universo de selección mixta')
+
+    n_validos = X.notna().sum()
+    n_distintos = X.nunique(dropna=True)
+    aptas = X.columns[(n_validos > 0) & (n_distintos > 1)].tolist()
+    f = pd.Series(np.nan, index=X.columns, dtype=float)
+    p = f.copy()
+    if aptas:
+        imputado = SimpleImputer(strategy='median').fit_transform(X[aptas])
+        with np.errstate(divide='ignore', invalid='ignore'):
+            scores, pvalues = f_classif(imputado, y)
+        f.loc[aptas] = scores
+        p.loc[aptas] = pvalues
+
+    reporte = pd.DataFrame({
+        'Variable': X.columns, 'Score_F_ANOVA': f.to_numpy(),
+        'P_Value': p.to_numpy(), 'N_no_nulos': n_validos.to_numpy(),
+        'N_distintos': n_distintos.to_numpy()
+    })
+    reporte['Etapa'] = etapa
+    reporte['N_train'] = len(train_fold)
+    reporte['Positivos_train'] = int(y.sum())
+    reporte['Fecha_max_train'] = str(train_fold['fecha'].max().date())
+    reporte['Alpha'] = alpha
+    reporte['Protegida'] = reporte['Variable'].isin(nums)
+    reporte['Estado_ANOVA'] = np.select(
+        [reporte['N_no_nulos'].eq(0), reporte['N_distintos'].le(1),
+         ~np.isfinite(reporte['P_Value']), reporte['P_Value'].le(alpha)],
+        ['SIN_DATOS', 'CONSTANTE', 'NO_EVALUABLE', 'PASA'],
+        default='NO_PASA')
+    # Primera etapa: filtro univariado, con excepción explícita de protegidas.
+    reporte['Supera_filtro_mixto'] = reporte['Protegida'] | reporte['Estado_ANOVA'].eq('PASA')
+    # Segunda etapa: alcance fijo del experimento; candidatas significativas
+    # quedan documentadas para experimentos futuros, nunca se añaden aquí.
+    reporte['Decision'] = np.where(reporte['Protegida'], 'CONSERVADA', 'ELIMINADA')
+    reporte['Motivo'] = np.select(
+        [reporte['Protegida'] & reporte['Estado_ANOVA'].eq('PASA'),
+         reporte['Protegida'], reporte['Estado_ANOVA'].eq('PASA')],
+        ['ANOVA_Y_CONTRATO', 'CONTRATO_PREDICTOR_PROTEGIDO', 'FUERA_ALCANCE_MODELO_FIJO'],
+        default='DESCARTE_' + reporte['Estado_ANOVA'])
+    seleccion = reporte.loc[
+        reporte['Supera_filtro_mixto'] & reporte['Protegida'], 'Variable'
+    ].tolist()
+
+    # Comuna es categórica: no se le asigna un p-valor ANOVA numérico.
+    if cats:
+        categoricas = pd.DataFrame({
+            'Variable': cats, 'Etapa': etapa, 'N_train': len(train_fold),
+            'Positivos_train': int(y.sum()), 'Fecha_max_train': str(train_fold['fecha'].max().date()),
+            'Alpha': alpha, 'Protegida': True, 'Estado_ANOVA': 'NO_APLICA_CATEGORICA',
+            'Supera_filtro_mixto': True, 'Decision': 'CONSERVADA',
+            'Motivo': 'CONTRATO_CATEGORICA'
+        })
+        reporte = pd.concat([reporte, categoricas], ignore_index=True)
+
+    # Control de regresión: nunca alterar cantidad, identidad u orden.
+    if seleccion != list(nums) or reporte.loc[
+            reporte['Decision'].eq('CONSERVADA'), 'Variable'].tolist() != list(nums) + list(cats):
+        raise RuntimeError(f'Selección alteró el contrato de predictores: {etapa}')
+    LOG.info('Selección mixta %s: %d candidatas; %d conservadas; %d descartadas por filtro; %d por alcance.',
+             etapa, len(reporte), len(nums) + len(cats),
+             int((~reporte['Supera_filtro_mixto']).sum()),
+             int((reporte['Motivo'] == 'FUERA_ALCANCE_MODELO_FIJO').sum()))
+    return seleccion, list(cats), reporte
+
+
+def guardar_resumen_seleccion_mixta(reportes, salida):
+    resumen = []
+    for r in reportes:
+        resumen.append({
+            'etapa': str(r['Etapa'].iloc[0]),
+            'total_candidatas_incluida_comuna': len(r),
+            'conservadas': int(r['Decision'].eq('CONSERVADA').sum()),
+            'eliminadas_por_filtro': int((~r['Supera_filtro_mixto']).sum()),
+            'eliminadas_por_alcance': int(r['Motivo'].eq('FUERA_ALCANCE_MODELO_FIJO').sum()),
+            'protegidas_numericas_sin_significancia_o_no_evaluables': int(
+                (r['Protegida'] & ~r['Estado_ANOVA'].isin(['PASA', 'NO_APLICA_CATEGORICA'])).sum())
+        })
+    (salida / 'resumen_seleccion_mixta.json').write_text(
+        json.dumps(resumen, ensure_ascii=False, indent=2), encoding='utf-8')
+
+
 def crear_pipeline(nombre,nums,cats,cfg,parametros=None):
     # AQUÍ ESTÁ EL CAMBIO: Se usa RobustScaler en lugar de StandardScaler para manejar los outliers
     pnum=Pipeline([('imputar',SimpleImputer(strategy='median',add_indicator=False,keep_empty_features=True)),
@@ -213,7 +347,7 @@ def crear_pipeline(nombre,nums,cats,cfg,parametros=None):
     else: raise ValueError(nombre)
     
     etapas=[('preprocesar',transformar)]
-    # Conjunto fijo: no aplicar selección supervisada ni SelectKBest.
+    # El selector externo por fold mantiene el contrato; no aplicar SelectKBest adicional.
     etapas.append(('modelo',clas))
     
     pipe=Pipeline(etapas)
@@ -437,12 +571,19 @@ def main(argv=None):
     train, nums, cats, info = cargar_preparar(cfg,salida)
     LOG.info('Set de entrenamiento activo: TRAIN=%d (+%d positivos)',info['filas_train'],info['positivos_train'])
     
-    # 2. Variables fijadas por el experimento; informe ANOVA/RF después de CV.
-    features = nums + cats
+    # 2. Contrato de predictores del experimento (identidad y orden congelados).
     objetivo = cfg['objetivo']
     
     # 3. Generar Folds para validación cruzada temporal
     folds = generar_folds(train,cfg)
+    selecciones_fold = {}
+    reportes_mixtos = []
+    for fold_id, tr, va in folds:
+        ns, cs, reporte = seleccionar_mixto(train.iloc[tr], nums, cats, cfg, f'fold_{fold_id}')
+        selecciones_fold[fold_id] = (ns, cs)
+        reportes_mixtos.append(reporte)
+    pd.concat(reportes_mixtos, ignore_index=True).to_csv(
+        salida / 'reporte_seleccion_mixta_por_fold.csv', index=False)
     
     # 4. Configurar Grillas de Hiperparámetros
     modelos = cfg['modelos']
@@ -464,9 +605,11 @@ def main(argv=None):
         for parametros in grids[nombre]:
             metrics=[]
             for año,tr,va in folds:
-                p = crear_pipeline(nombre, nums, cats, cfg, parametros)
-                p.fit(train.iloc[tr][features], train.iloc[tr][objetivo])
-                estimado = p.predict_proba(train.iloc[va][features])[:,1]
+                ns, cs = selecciones_fold[año]
+                seleccion_fold = ns + cs
+                p = crear_pipeline(nombre, ns, cs, cfg, parametros)
+                p.fit(train.iloc[tr][seleccion_fold], train.iloc[tr][objetivo])
+                estimado = p.predict_proba(train.iloc[va][seleccion_fold])[:,1]
                 
                 fila = {'modelo':nombre, 'fold_validacion':int(año), 'parametros':json.dumps(parametros,ensure_ascii=False),
                         'n_validacion':len(va), 'positivos_validacion':int(train.iloc[va][objetivo].sum())}
@@ -558,9 +701,12 @@ def main(argv=None):
     # Reporte de relevancia descriptivo: nunca se utiliza para elegir predictores o parámetros.
     seleccionar_y_reportar_features(train, nums, objetivo, salida)
     
-    # Entrenar modelo final ganador con toda la data de TRAIN y variables fijas
-    pipe = crear_pipeline(ganador, nums, cats, cfg, parametros_elegidos[ganador])
-    pipe.fit(train[features], train[objetivo])
+    # Reajustar la selección mixta solo sobre TRAIN completo, sin consultar TEST.
+    ns, cs, reporte_final = seleccionar_mixto(train, nums, cats, cfg, 'train_final')
+    reporte_final.to_csv(salida / 'reporte_seleccion_mixta_train_final.csv', index=False)
+    guardar_resumen_seleccion_mixta(reportes_mixtos + [reporte_final], salida)
+    pipe = crear_pipeline(ganador, ns, cs, cfg, parametros_elegidos[ganador])
+    pipe.fit(train[ns + cs], train[objetivo])
     
     import joblib
     joblib.dump(pipe, salida/'modelo_ganador_train.joblib')
