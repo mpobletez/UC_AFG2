@@ -3,16 +3,6 @@
   "hoja_excel": "INE_CONAF_NASA",
   "salida": "resultados",
   "objetivo": "ocurrencia_incendio",
-  "variables_climaticas": [
-    "E10000001_Temperatura_maxima_absoluta",
-    "E10000002_Temperatura_minima_absoluta",
-    "E10000003_Temperatura_media",
-    "E10000004_Temperatura_maxima_media",
-    "E10000005_Temperatura_minima_media",
-    "E10000006_Humedad_relativa_media",
-    "E10000007_Radiacion_global_media__Wh_m",
-    "E20105001_Cantidad_de_agua_caida"
-  ],
   "incluir_estacionalidad": true,
   "incluir_comuna": true,
   "imputacion_numerica": "median",

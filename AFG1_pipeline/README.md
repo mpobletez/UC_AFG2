@@ -29,22 +29,22 @@ La entrada es `../unificado/AFG1_ACTUALIZADO_CLIMA_NASA_VALIDADO.xlsx` respecto 
 | Modelos | baseline, logistica, random_forest, xgboost |
 | Imputación | mediana |
 | Estacionalidad | habilitada |
-| Comuna como predictor categórico | deshabilitada |
+| Comuna como predictor categórico | habilitada |
 | SelectKBest opcional | deshabilitado (seleccion_k = 0) |
-| Umbral | 0.5 |
+| Umbral | 0.675 |
 | Semilla | 42 |
 | Salida | resultados/ |
 
-Los hiperparámetros y grillas están definidos en configuracion.json. La lista variables_climaticas permanece en la configuración, pero la preparación actual genera rezagos dinámicos de las columnas numéricas elegibles, no solo de esa lista.
+Los hiperparámetros y grillas están definidos en configuracion.json. La clave variables_climaticas se elimina del JSON. La ingeniería recibe las fuentes devueltas por seleccionar_fuentes_anova() para cada fold y para el ajuste final.
 
 ## Metodología implementada
 
 1. Leer el Excel, validar llaves temporales y objetivo, construir fecha y ordenar por comuna y mes.
 2. Separar cronológicamente TEST y exportarlo a dataset_test_aislado.csv. No se evalúa en esta versión.
-3. Limpiar TRAIN: convertir variables a numéricas y eliminar columnas totalmente nulas o constantes.
-4. Crear rezagos de un mes por comuna, únicamente cuando los meses sean consecutivos, e incluir estacionalidad mediante seno y coseno.
-5. Selección supervisada global de TRAIN mediante ANOVA e importancia Random Forest: eliminar si p-value > 0.05 **y** importancia RF < 0.005.
-6. Construir folds Walk-Forward en TRAIN por meses completos. Se omiten folds que no tengan ambas clases en entrenamiento y validación; se exigen al menos dos folds válidos.
+3. Construir folds Walk-Forward en TRAIN por meses completos. Se omiten folds que no tengan ambas clases en entrenamiento y validación; se exigen al menos dos folds válidos.
+4. Aplicar selección ANOVA mixta exclusivamente sobre el entrenamiento de cada fold. Evaluar el rezago calendario de un mes de las fuentes ambientales INE/NASA; aplicar mediana solo con ese entrenamiento.
+5. A partir de la lista devuelta por el selector, construir lag1/2/3 y media3 de las ocho fuentes, más seno/coseno y comuna, respetando el orden original.
+6. Construir la matriz del fold usando solo su historia hasta el final de validación y sin datos contemporáneos ni futuros en los rezagos. Reajustar el selector sobre TRAIN completo después de CV.
 7. Ajustar los pipelines de cada modelo por fold y elegir hiperparámetros por PR-AUC media; reportar ROC-AUC, precisión, recall, F1, Brier, balanced accuracy y matrices de confusión.
 8. Elegir el mejor modelo no-baseline por PR-AUC CV, reentrenarlo en todo TRAIN y guardar el modelo. TEST permanece reservado.
 
@@ -57,7 +57,10 @@ En `AFG1_pipeline/resultados/`:
 | dataset_test_aislado.csv | Test cronológico reservado |
 | diagnostico_datos.json | Diagnóstico y partición |
 | reglas_limpieza_features.json | Columnas descartadas |
-| reporte_seleccion_variables.csv | ANOVA e importancia RF |
+| reporte_seleccion_variables.csv | Reporte heredado descriptivo de derivadas ANOVA/RF; no decide el modelo |
+| reporte_anova_por_fold.csv | Selección de fuentes y motivos por fold |
+| reporte_anova_train_final.csv | Selección de fuentes en TRAIN final |
+| variables_seleccionadas_anova.json | Salida efectiva del selector y resumen por etapa |
 | metricas_por_fold.csv | Métricas de validación |
 | tabla_matriz_confusion.csv | TP, FN, FP, TN y porcentajes |
 | tabla_metricas_modelos.csv | Comparación por métricas |
@@ -70,9 +73,43 @@ Cargar archivos joblib únicamente desde fuentes confiables. El modelo serializa
 
 ## Limitaciones y controles pendientes
 
-- La selección supervisada y parte de la limpieza se aplican sobre TRAIN completo antes de los folds; corregir en una iteración separada para evitar sesgo optimista interno.
-- La exclusión de la cantidad contemporánea de incendios se logra mediante rezagos; el código actual puede incluir cantidad_incendios_lag1. Auditar disponibilidad temporal de todos los predictores, especialmente variables anuales.
+- El ANOVA se ajusta dentro de cada entrenamiento temporal; el criterio experto procede de experimentos previos y su elección histórica no tiene validación independiente en estos mismos folds.
+- Ni ocurrencia ni cantidad de incendios son candidatas. Auditar disponibilidad histórica de las fuentes ambientales adicionales antes de incorporarlas al modelo.
 - La variable objetivo depende de cobertura CONAF y de conteos precalculados; validar ausencias frente a falta de información.
 - La clase positiva es escasa. Interpretar métricas por fold y no asumir desempeño operativo.
 - Los resultados de experimentos anteriores no se presentan como resultados de esta versión. Regenerar las tablas y comparar bajo el mismo conjunto de datos y configuración.
 - Registrar versiones exactas de dependencias, commit, configuración y hashes de fuentes para reproducibilidad.
+
+
+## AFG III — selección mixta ANOVA (fix-anova-michel)
+
+Base: main 258a01ac09d28b8d77af81c9f2276061ac15e6d1.
+
+El selector evalúa las columnas ambientales con prefijo E + ocho dígitos + guion
+bajo, además de las ocho fuentes protegidas explícitas. Calcula f_classif
+sobre lag1 por comuna y calendario; excluye del cálculo las fuentes nulas
+o constantes, y utiliza imputación mediana en el entrenamiento del fold.
+El umbral nominal es p <= 0.05, sin calibración usando validación ni TEST.
+Los p-valores son exploratorios, no pruebas inferenciales confirmatorias
+(dependencia temporal/espacial, desbalance, múltiples pruebas e imputación).
+
+El criterio experto protege las ocho fuentes del experimento anterior, incluso
+si no superan ANOVA. Las candidatas adicionales que superen el filtro se
+registran por separado como fuera del alcance del modelo congelado; las demás
+se descartan por el filtro estadístico o por falta de variación/datos.
+El modelo consume la salida de la tabla de decisiones, no una lista del JSON.
+La protección se define de forma explícita en FUENTES_CLIMATICAS_PROTEGIDAS.
+No se afirma que ANOVA, por sí solo, descubra esas ocho fuentes: su capacidad
+de cambiar la matriz predictiva se restringe deliberadamente para preservar
+el experimento de referencia. No es un modelo de efectos mixtos.
+
+Se conserva la ingeniería temporal original (32 derivadas, 2 estacionales,
+comuna), la semilla 42, el umbral 0.675, las grillas y los modelos.
+Los resultados deben comprobarse con el mismo Excel, entorno y configuración
+equivalente, sin regenerar NASA entre ejecuciones. Comparar los cuatro CSV
+de métricas con main; no se ha ejecutado el modelo integral en esta modificación.
+
+Pruebas locales:
+
+    python -m unittest discover -s AFG1_pipeline -p "test_anova_michel.py"
+

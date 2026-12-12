@@ -127,28 +127,150 @@ def cargar_preparar(cfg, salida):
     test.to_csv(ruta_test, index=False)
     LOG.info(f"¡Atención! Datos de TEST aislados y exportados a {ruta_test}. No intervendrán más.")
 
-    # Predictores fijados a priori para reproducir el experimento ganador.
-    # No se elimina ninguna variable según estadísticas del TRAIN completo.
-    clim = list(cfg['variables_climaticas'])
-    if len(clim) != 8 or len(set(clim)) != 8 or any(c not in train for c in clim):
-        raise ValueError('Se requieren las ocho variables climáticas configuradas')
     if train.duplicated(['comuna', 'fecha']).any():
         raise ValueError('Llaves duplicadas comuna-mes en TRAIN')
     if not train[cfg['objetivo']].isin([0, 1]).all():
         raise ValueError('Target no binario en TRAIN')
 
-    LOG.info('Auditoría y limpieza: conversión numérica de ocho variables climáticas; sin selección global.')
+    info = {
+        'particion': particion_info,
+        'filas_train': len(train),
+        'positivos_train': int(train[cfg['objetivo']].sum()),
+        'target_por_ano': {str(k): int(v) for k, v in df.groupby('año')[cfg['objetivo']].sum().items()}
+    }
+    return train, info
+
+
+
+# Criterio experto de conservación: fuentes climáticas del experimento previo.
+# No es una lista de variables descubiertas exclusivamente por ANOVA.
+FUENTES_CLIMATICAS_PROTEGIDAS = (
+    "E10000001_Temperatura_maxima_absoluta",
+    "E10000002_Temperatura_minima_absoluta",
+    "E10000003_Temperatura_media",
+    "E10000004_Temperatura_maxima_media",
+    "E10000005_Temperatura_minima_media",
+    "E10000006_Humedad_relativa_media",
+    "E10000007_Radiacion_global_media__Wh_m",
+    "E20105001_Cantidad_de_agua_caida",
+)
+
+
+def seleccionar_fuentes_anova(train_fold, objetivo, etapa):
+    """ANOVA de rezago 1 por fuente ambiental + conservación experta.
+
+    Solo recibe entrenamiento; las fuentes no protegidas que superan ANOVA
+    quedan como candidatas futuras, fuera del alcance de este modelo congelado.
+    La lista que consume la ingeniería se obtiene de la decisión del reporte.
+    """
+    import re
+
+    protegidas = FUENTES_CLIMATICAS_PROTEGIDAS
+    faltantes = [c for c in protegidas if c not in train_fold.columns]
+    if faltantes:
+        raise ValueError(f'Fuentes climáticas protegidas ausentes: {faltantes}')
+    extras = sorted(c for c in train_fold.columns
+                    if re.match(r'^E\d{8}_', c) and c not in protegidas
+                    and c != objetivo and c != 'cantidad_incendios')
+    candidatas = list(protegidas) + extras
+    y = train_fold[objetivo]
+    if set(y.unique()) != {0, 1}:
+        raise ValueError(f'ANOVA requiere ambas clases: {etapa}')
+
+    # Evaluar información del mes anterior, nunca el clima del mes objetivo.
+    panel = train_fold.set_index(['comuna', 'fecha']).sort_index()
+    bruto = panel[candidatas].apply(
+        lambda s: pd.to_numeric(s.astype(str).str.replace(',', '.', regex=False),
+                                errors='coerce')
+    ).replace([np.inf, -np.inf], np.nan)
+    bloques = []
+    for comuna, g in bruto.groupby(level=0):
+        g = g.droplevel(0)
+        fechas = pd.date_range(g.index.min(), g.index.max(), freq='MS')
+        lag = g.reindex(fechas).shift(1)
+        lag['comuna'], lag['fecha'] = comuna, fechas
+        bloques.append(lag.set_index(['comuna', 'fecha']))
+    X = pd.concat(bloques).reindex(
+        pd.MultiIndex.from_frame(train_fold[['comuna', 'fecha']])
+    )
+    X.index = train_fold.index
+    n_validos = X.notna().sum()
+    n_distintos = X.nunique(dropna=True)
+    aptas = X.columns[(n_validos > 0) & (n_distintos > 1)].tolist()
+    f = pd.Series(np.nan, index=candidatas, dtype=float)
+    p = f.copy()
+    if aptas:
+        imputado = SimpleImputer(strategy='median').fit_transform(X[aptas])
+        with np.errstate(divide='ignore', invalid='ignore'):
+            scores, pvalues = f_classif(imputado, y)
+        f.loc[aptas], p.loc[aptas] = scores, pvalues
+
+    alpha = 0.05
+    r = pd.DataFrame({
+        'Variable': candidatas, 'Score_F_ANOVA': f.to_numpy(),
+        'P_Value': p.to_numpy(), 'N_no_nulos': n_validos.to_numpy(),
+        'N_distintos': n_distintos.to_numpy(),
+    })
+    r['Etapa'] = etapa
+    r['Transformacion_ANOVA'] = 'lag1_calendario'
+    r['N_train'] = len(train_fold)
+    r['Positivos_train'] = int(y.sum())
+    r['Fecha_max_train'] = str(train_fold['fecha'].max().date())
+    r['Alpha'] = alpha
+    r['Protegida'] = r['Variable'].isin(protegidas)
+    r['Estado_ANOVA'] = np.select(
+        [r['N_no_nulos'].eq(0), r['N_distintos'].le(1),
+         ~np.isfinite(r['P_Value']), r['P_Value'].le(alpha)],
+        ['SIN_DATOS', 'CONSTANTE', 'NO_EVALUABLE', 'PASA'],
+        default='NO_PASA')
+    r['Supera_filtro_mixto'] = r['Estado_ANOVA'].eq('PASA') | r['Protegida']
+    r['Decision'] = 'ELIMINADA'
+    r['Motivo'] = 'DESCARTE_' + r['Estado_ANOVA']
+    r.loc[r['Estado_ANOVA'].eq('PASA'), 'Motivo'] = 'FUERA_ALCANCE_MODELO_FIJO'
+    conservar = r['Supera_filtro_mixto'] & r['Protegida']
+    r.loc[conservar, 'Decision'] = 'CONSERVADA'
+    r.loc[conservar, 'Motivo'] = 'CRITERIO_EXPERTO_PROTEGIDA'
+    r.loc[conservar & r['Estado_ANOVA'].eq('PASA'), 'Motivo'] = 'ANOVA_Y_CRITERIO_EXPERTO'
+    seleccion = r.loc[r['Decision'].eq('CONSERVADA'), 'Variable'].tolist()
+    if seleccion != list(protegidas):
+        raise RuntimeError(f'La selección alteró el contrato de ocho fuentes: {etapa}')
+    LOG.info('ANOVA mixto %s: %d fuentes evaluadas, %d conservadas, %d descartadas por filtro, %d por alcance.',
+             etapa, len(r), len(seleccion), int((~r['Supera_filtro_mixto']).sum()),
+             int(r['Motivo'].eq('FUERA_ALCANCE_MODELO_FIJO').sum()))
+    LOG.info('Fuentes seleccionadas %s: %s', etapa, seleccion)
+    return seleccion, r
+
+
+def guardar_seleccion_anova(reportes, seleccion_final, salida):
+    """Exportar trazabilidad y lista de fuentes que efectivamente consume el modelo."""
+    por_fold = reportes[:-1]
+    pd.concat(por_fold, ignore_index=True).to_csv(
+        salida / 'reporte_anova_por_fold.csv', index=False)
+    reportes[-1].to_csv(salida / 'reporte_anova_train_final.csv', index=False)
+    resumen = []
+    for r in reportes:
+        resumen.append({
+            'etapa': r['Etapa'].iloc[0],
+            'evaluadas': len(r),
+            'conservadas': int(r['Decision'].eq('CONSERVADA').sum()),
+            'descartadas_por_filtro': int((~r['Supera_filtro_mixto']).sum()),
+            'descartadas_por_alcance': int(r['Motivo'].eq('FUERA_ALCANCE_MODELO_FIJO').sum()),
+            'conservadas_por_excepcion_experta': int(r['Motivo'].eq('CRITERIO_EXPERTO_PROTEGIDA').sum()),
+            'seleccionadas': r.loc[r['Decision'].eq('CONSERVADA'), 'Variable'].tolist()
+        })
+    (salida / 'variables_seleccionadas_anova.json').write_text(
+        json.dumps({'fuentes_climaticas': seleccion_final, 'etapas': resumen},
+                   ensure_ascii=False, indent=2), encoding='utf-8')
+
+
+def construir_predictores(datos, fuentes_seleccionadas):
+    """Ingeniería original de main, alimentada por la salida del selector."""
+    train = datos.copy()
+    clim = list(fuentes_seleccionadas)
+    if not clim or len(set(clim)) != len(clim) or any(c not in train for c in clim):
+        raise ValueError('Salida de selección ANOVA inválida')
     for c in clim:
         train[c] = pd.to_numeric(train[c].astype(str).str.replace(',', '.', regex=False), errors='coerce')
-
-    # Conservar contrato de salida: no se aplican descartes aprendidos globalmente.
-    cols_100_nulos, cols_borrar_constantes = [], []
-    diccionario_limpieza = {
-        'columnas_100_nulos': cols_100_nulos,
-        'columnas_sin_varianza': cols_borrar_constantes,
-        'modo': 'predictores_climaticos_fijos_sin_descartes_globales'
-    }
-    (salida/'reglas_limpieza_features.json').write_text(json.dumps(diccionario_limpieza, ensure_ascii=False, indent=2), encoding='utf-8')
 
     # Completar meses calendario por comuna, sin usar TEST ni el clima del mes objetivo.
     panel = train.set_index(['comuna', 'fecha']).sort_index()
@@ -178,18 +300,8 @@ def cargar_preparar(cfg, salida):
     categorias = ['comuna']
     LOG.info('Ingeniería experimental: %d variables numéricas + comuna; lag1/2/3, media3 previa y estacionalidad.', len(features))
 
-    info = {
-            'particion': particion_info, 
-            'filas_train': len(train), 
-            'positivos_train': int(train[cfg['objetivo']].sum()),
-            'variables_numericas_activas': len(features), 
-            'columnas_descartadas_total': len(cols_100_nulos) + len(cols_borrar_constantes),
-            'target_por_ano': {str(k): int(v) for k, v in df.groupby('año')[cfg['objetivo']].sum().items()}
-        }
+    return train, features, categorias
 
-    (salida/'diagnostico_datos.json').write_text(json.dumps(info, ensure_ascii=False, indent=2), encoding='utf-8')
-
-    return train, features, categorias, info
 
 def crear_pipeline(nombre,nums,cats,cfg,parametros=None):
     # AQUÍ ESTÁ EL CAMBIO: Se usa RobustScaler en lugar de StandardScaler para manejar los outliers
@@ -213,7 +325,7 @@ def crear_pipeline(nombre,nums,cats,cfg,parametros=None):
     else: raise ValueError(nombre)
     
     etapas=[('preprocesar',transformar)]
-    # Conjunto fijo: no aplicar selección supervisada ni SelectKBest.
+    # Las columnas ya provienen del selector mixto ANOVA por fold.
     etapas.append(('modelo',clas))
     
     pipe=Pipeline(etapas)
@@ -431,19 +543,30 @@ def graficos_resultados_negocio(salida, df_resultados):
 def main(argv=None):
     ap=argparse.ArgumentParser();ap.add_argument('--config',default=str(Path(__file__).resolve().parent / 'configuracion.json'));args=ap.parse_args(argv)
     cfg=leer_config(args.config);salida=resolver(cfg,cfg['salida']);configurar_logger(salida)
-    LOG.info('Inicio pipeline AFG1 experimental; TEST aislado. Predictores fijos clima_lag123_media3 + comuna; logística C=0.1, mediana sin indicadores, RobustScaler.')
-    
-    # 1. Cargar y preparar datos (Train aislado y variables iniciales)
-    train, nums, cats, info = cargar_preparar(cfg,salida)
-    LOG.info('Set de entrenamiento activo: TRAIN=%d (+%d positivos)',info['filas_train'],info['positivos_train'])
-    
-    # 2. Variables fijadas por el experimento; informe ANOVA/RF después de CV.
-    features = nums + cats
+    LOG.info('Inicio pipeline AFG1: ANOVA mixto por fold; TEST aislado.')
+    # Separar TEST antes de calcular cualquier estadístico de selección.
+    train_raw, info = cargar_preparar(cfg, salida)
     objetivo = cfg['objetivo']
-    
-    # 3. Generar Folds para validación cruzada temporal
-    folds = generar_folds(train,cfg)
-    
+    LOG.info('Set de entrenamiento activo: TRAIN=%d (+%d positivos)',
+             info['filas_train'], info['positivos_train'])
+
+    folds = generar_folds(train_raw, cfg)
+    datos_por_fold = {}
+    reportes_anova = []
+    for fold_id, tr, va in folds:
+        fuentes, reporte = seleccionar_fuentes_anova(
+            train_raw.iloc[tr], objetivo, f'fold_{fold_id}')
+        reportes_anova.append(reporte)
+        # Conservar el orden de filas de main dentro de cada partición.
+        # Los rezagos se construyen con la historia disponible hasta el fin
+        # de validación, sin usar valores contemporáneos ni futuros.
+        datos = train_raw.iloc[np.concatenate([tr, va])]
+        fold_data, ns, cs = construir_predictores(datos, fuentes)
+        datos_por_fold[fold_id] = (fold_data.iloc[:len(tr)],
+                                  fold_data.iloc[len(tr):], ns, cs)
+    pd.concat(reportes_anova, ignore_index=True).to_csv(
+        salida / 'reporte_anova_por_fold.csv', index=False)
+
     # 4. Configurar Grillas de Hiperparámetros
     modelos = cfg['modelos']
     grids = {
@@ -464,13 +587,15 @@ def main(argv=None):
         for parametros in grids[nombre]:
             metrics=[]
             for año,tr,va in folds:
-                p = crear_pipeline(nombre, nums, cats, cfg, parametros)
-                p.fit(train.iloc[tr][features], train.iloc[tr][objetivo])
-                estimado = p.predict_proba(train.iloc[va][features])[:,1]
+                train_fold, val_fold, ns, cs = datos_por_fold[año]
+                features_fold = ns + cs
+                p = crear_pipeline(nombre, ns, cs, cfg, parametros)
+                p.fit(train_fold[features_fold], train_fold[objetivo])
+                estimado = p.predict_proba(val_fold[features_fold])[:,1]
                 
                 fila = {'modelo':nombre, 'fold_validacion':int(año), 'parametros':json.dumps(parametros,ensure_ascii=False),
-                        'n_validacion':len(va), 'positivos_validacion':int(train.iloc[va][objetivo].sum())}
-                fila.update(medir(train.iloc[va][objetivo].to_numpy(), estimado, cfg['umbral']))
+                        'n_validacion':len(va), 'positivos_validacion':int(val_fold[objetivo].sum())}
+                fila.update(medir(val_fold[objetivo].to_numpy(), estimado, cfg['umbral']))
                 metrics.append(fila)
                 
             valor = float(np.mean([x['pr_auc'] for x in metrics]))
@@ -555,10 +680,28 @@ def main(argv=None):
     ganador = str(candidatos.iloc[0]['modelo'])
     LOG.info('Ganador por PR-AUC CV (no baseline): %s', ganador)
     
-    # Reporte de relevancia descriptivo: nunca se utiliza para elegir predictores o parámetros.
+    # Reajustar el selector sobre TRAIN completo solo después de la CV.
+    fuentes_final, reporte_final = seleccionar_fuentes_anova(train_raw, objetivo, 'train_final')
+    guardar_seleccion_anova(reportes_anova + [reporte_final], fuentes_final, salida)
+    train, nums, cats = construir_predictores(train_raw, fuentes_final)
+    features = nums + cats
+    info['variables_numericas_activas'] = len(nums)
+    info['columnas_descartadas_total'] = int(reporte_final['Decision'].eq('ELIMINADA').sum())
+    info['fuentes_climaticas_seleccionadas'] = fuentes_final
+    (salida/'diagnostico_datos.json').write_text(json.dumps(info, ensure_ascii=False, indent=2), encoding='utf-8')
+    reglas = {
+        'columnas_100_nulos': reporte_final.loc[
+            reporte_final['Estado_ANOVA'].eq('SIN_DATOS') & ~reporte_final['Protegida'], 'Variable'].tolist(),
+        'columnas_sin_varianza': reporte_final.loc[
+            reporte_final['Estado_ANOVA'].eq('CONSTANTE') & ~reporte_final['Protegida'], 'Variable'].tolist(),
+        'modo': 'anova_lag1_mixto_por_fold'
+    }
+    (salida/'reglas_limpieza_features.json').write_text(json.dumps(reglas, ensure_ascii=False, indent=2), encoding='utf-8')
+
+    # Reporte heredado de relevancia de las derivadas: exclusivamente descriptivo.
     seleccionar_y_reportar_features(train, nums, objetivo, salida)
-    
-    # Entrenar modelo final ganador con toda la data de TRAIN y variables fijas
+
+    # Entrenar modelo final con los predictores devueltos por el selector.
     pipe = crear_pipeline(ganador, nums, cats, cfg, parametros_elegidos[ganador])
     pipe.fit(train[features], train[objetivo])
     
