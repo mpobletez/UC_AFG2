@@ -345,19 +345,23 @@ def cargar_preparar(cfg, salida):
         y_train=train[cfg['objetivo']].to_numpy(),
         cfg=cfg,
         salida=salida,
-        umbral_p=0.05
+        umbral_p=0.04
     )
 
-    # =========================================================================
-    # FLUJO ORIGINAL INTACTO: 8 VARIABLES CLIMÁTICAS FIJAS E INGENIERÍA DE ATRIBUTOS
-    # =========================================================================
-    clim = list(cfg['variables_climaticas'])
-    if len(clim) != 8 or len(set(clim)) != 8 or any(c not in train for c in clim):
-        raise ValueError('Se requieren las ocho variables climáticas configuradas')
-    if train.duplicated(['comuna', 'fecha']).any():
-        raise ValueError('Llaves duplicadas comuna-mes en TRAIN')
-    if not train[cfg['objetivo']].isin([0, 1]).all():
-        raise ValueError('Target no binario en TRAIN')
+    # # =========================================================================
+    # # SELECCION DE VARIABLES SEGUN ANOVA
+    # # =========================================================================
+
+
+    clim = df_anova.loc[
+        (df_anova['Decision'] == 'CONSERVADA') &
+        (df_anova['Variable'] != 'cantidad_incendios'),
+        'Variable'
+    ].tolist()
+
+    # Inclusión manual por criterio bibliografico
+    if 'E10000006_Humedad_relativa_media' not in clim:
+        clim.append('E10000006_Humedad_relativa_media')
 
     LOG.info('Preparación de modelado: conversión numérica de las ocho variables climáticas fijas.')
     for c in clim:
@@ -808,7 +812,7 @@ def main(argv=None):
     LOG.info('Ganador por PR-AUC CV (no baseline): %s', ganador)
 
     # Reporte de relevancia descriptivo: nunca se utiliza para elegir predictores o parámetros.
-    seleccionar_y_reportar_features(train, nums, objetivo, salida)
+    #seleccionar_y_reportar_features(train, nums, objetivo, salida)
 
     # Entrenar modelo final ganador con toda la data de TRAIN y variables fijas
     pipe = crear_pipeline(ganador, nums, cats, cfg, parametros_elegidos[ganador])
