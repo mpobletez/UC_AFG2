@@ -676,6 +676,147 @@ def graficos_resultados_negocio(salida, df_resultados):
     plt.close(fig)
 
 
+# === [ETAPA 8 - NUEVO: EVALUACIÓN FINAL DEL TEST RESERVADO] ===
+def preparar_test_reservado(train, nums, cats, cfg, salida, info):
+    """Reproduce los atributos de TRAIN en TEST sin ajustar ningún transformador.
+
+    Conserva exactamente la selección de variables de Main y el calendario de
+    cada comuna. Los rezagos del primer mes de TEST pueden usar clima histórico
+    de TRAIN; los siguientes, clima de meses anteriores de TEST (evaluación
+    mensual rodante). Nunca usa etiquetas ni clima del mes objetivo.
+    """
+    test = pd.read_csv(salida / 'dataset_test_aislado.csv', parse_dates=['fecha'],
+                       float_precision='round_trip')
+    objetivo = cfg['objetivo']
+    llaves = ['comuna', 'fecha']
+    corte = pd.Timestamp(info['particion']['fecha_corte_test'])
+    if test.empty or test[llaves].isna().any().any() or test.duplicated(llaves).any():
+        raise ValueError('TEST reservado vacío o con llaves inválidas')
+    if not (train.fecha < corte).all() or not (test.fecha >= corte).all():
+        raise ValueError('La separación cronológica TRAIN/TEST no coincide con el corte')
+    if not test[objetivo].isin([0, 1]).all():
+        raise ValueError('Objetivo TEST no binario')
+
+    # Extraer las fuentes del esquema efectivo ya seleccionado en TRAIN.
+    clim = [c[:-5] for c in nums if c.endswith('_lag1')]
+    if objetivo in clim or 'cantidad_incendios' in clim:
+        raise ValueError('El objetivo y el conteo no pueden ser predictores')
+    esquema = ([f'{c}_lag{lag}' for c in clim for lag in (1, 2, 3)]
+               + [f'{c}_mean3' for c in clim] + ['mes_seno', 'mes_coseno'])
+    if list(nums) != esquema or list(cats) != ['comuna']:
+        raise ValueError('Esquema de atributos TEST distinto del modelo entrenado')
+
+    # Únicamente las columnas fuente, nunca el objetivo ni conteos de incendio.
+    antecedentes = pd.concat([train[llaves + clim], test[llaves + clim]],
+                             ignore_index=True)
+    if antecedentes.duplicated(llaves).any():
+        raise ValueError('Llaves comuna-mes TRAIN/TEST duplicadas')
+    for c in clim:
+        antecedentes[c] = pd.to_numeric(
+            antecedentes[c].astype(str).str.replace(',', '.', regex=False), errors='coerce')
+
+    # Misma ingeniería de atributos del pipeline original, en calendario completo.
+    panel = antecedentes.set_index(llaves).sort_index()
+    bloques = []
+    for comuna, g in panel.groupby(level=0):
+        sub = g.droplevel(0)[clim]
+        fechas = pd.date_range(sub.index.min(), sub.index.max(), freq='MS')
+        sub = sub.reindex(fechas)
+        sub['comuna'], sub['fecha'] = comuna, fechas
+        bloques.append(sub)
+    full = pd.concat(bloques, ignore_index=True).set_index(llaves)
+    derivadas = {}
+    for c in clim:
+        vals = full[c]
+        for lag in (1, 2, 3):
+            derivadas[f'{c}_lag{lag}'] = vals.groupby(level=0).shift(lag)
+        derivadas[f'{c}_mean3'] = derivadas[f'{c}_lag1'].groupby(level=0).transform(
+            lambda x: x.rolling(3, min_periods=3).mean())
+    derivadas['mes_seno'] = np.sin(2 * np.pi * full.index.get_level_values('fecha').month / 12)
+    derivadas['mes_coseno'] = np.cos(2 * np.pi * full.index.get_level_values('fecha').month / 12)
+    historico = pd.DataFrame(derivadas, index=full.index).reset_index()
+
+    # Control: extender el calendario con TEST no cambia ningún atributo de TRAIN.
+    control = train[llaves].merge(historico, on=llaves, how='left', sort=False,
+                                  validate='one_to_one')
+    np.testing.assert_allclose(control[nums].to_numpy(dtype=float),
+                               train[nums].to_numpy(dtype=float), equal_nan=True)
+    test = test.merge(historico, on=llaves, how='left', sort=False, validate='one_to_one')
+    return test
+
+
+def evaluar_test_reservado(pipe, ganador, train, nums, cats, cfg, salida, info):
+    """Evalúa únicamente el modelo ganador ya entrenado; no fit ni selección en TEST."""
+    LOG.info("=" * 80)
+    LOG.info("ETAPA 8 - EVALUACIÓN FINAL DEL TEST RESERVADO (MODELO GANADOR)")
+    LOG.info("=" * 80)
+    test = preparar_test_reservado(train, nums, cats, cfg, salida, info)
+    objetivo = cfg['objetivo']
+    umbral = float(cfg['umbral'])
+    y = test[objetivo].to_numpy(dtype=int)
+    p = pipe.predict_proba(test[nums + cats])[:, 1]
+    pred = (p >= umbral).astype(int)
+    m = medir(y, p, umbral)
+    tn, fp, fn, tp = confusion_matrix(y, pred, labels=[0, 1]).ravel()
+    matrix = np.array([[tn, fp], [fn, tp]], dtype=int)
+    total = matrix.sum(axis=1, keepdims=True)
+    pct = np.divide(matrix * 100.0, total,
+                    out=np.full((2, 2), np.nan), where=total != 0)
+    filas, columnas = ['Real 0', 'Real 1'], ['Predicho 0', 'Predicho 1']
+    tabla = pd.DataFrame(matrix, index=filas, columns=columnas)
+    tabla_pct = pd.DataFrame(pct, index=filas, columns=columnas)
+
+    LOG.info('TEST: %s a %s | %d registros | %d positivos | modelo=%s | umbral=%.3f',
+             test.fecha.min().date(), test.fecha.max().date(), len(test), int(y.sum()),
+             ganador, umbral)
+    LOG.info('MATRIZ DE CONFUSIÓN TEST (conteos)\n%s', tabla.to_string())
+    LOG.info('MATRIZ DE CONFUSIÓN TEST (%% por clase real)\n%s',
+             tabla_pct.round(2).to_string())
+    LOG.info('TEST | TP=%d | FP=%d | FN=%d | TN=%d', tp, fp, fn, tn)
+    resumen = {'modelo': ganador, 'umbral': umbral, 'n_test': len(test),
+               'positivos_test': int(y.sum()), 'inicio_test': str(test.fecha.min().date()),
+               'fin_test': str(test.fecha.max().date()), **m}
+    LOG.info('MÉTRICAS TEST (sin ajuste)\n%s', pd.DataFrame([resumen]).to_string(index=False))
+
+    # Salidas adicionales; las matrices, métricas y gráficos CV no se sobrescriben.
+    tabla.to_csv(salida / 'matriz_confusion_test.csv', index_label='Real / Predicho')
+    tabla_pct.to_csv(salida / 'matriz_confusion_test_porcentajes.csv',
+                     index_label='Real / Predicho', float_format='%.4f')
+    pd.DataFrame([resumen]).to_csv(salida / 'metricas_test_reservado.csv', index=False)
+    predicciones = test[['comuna', 'fecha', objetivo]].copy()
+    predicciones['probabilidad'] = p
+    predicciones['prediccion'] = pred
+    predicciones.to_csv(salida / 'predicciones_test_reservado.csv', index=False)
+
+    # Matrices gráficas: conteos absolutos y porcentajes normalizados por clase real.
+    for valores, porcentajes, archivo in [
+            (matrix, False, '06_matriz_confusion_test.png'),
+            (pct, True, '07_matriz_confusion_test_porcentajes.png')]:
+        fig, ax = plt.subplots(figsize=(6, 5))
+        vmax = 100.0 if porcentajes else max(1, int(matrix.max()))
+        im = ax.imshow(valores, cmap='Blues', vmin=0, vmax=vmax)
+        etiquetas = [['TN', 'FP'], ['FN', 'TP']]
+        for i in range(2):
+            for j in range(2):
+                valor = valores[i, j]
+                texto = ('N/D' if np.isnan(valor) else
+                         f'{valor:.1f}%' if porcentajes else str(int(valor)))
+                ax.text(j, i, f'{etiquetas[i][j]}\n{texto}', ha='center', va='center',
+                        fontsize=14, color='white' if valor > vmax / 2 else 'black')
+        ax.set_xticks([0, 1], columnas)
+        ax.set_yticks([0, 1], filas)
+        ax.set_xlabel('Clase predicha')
+        ax.set_ylabel('Clase real')
+        unidad = '% por clase real' if porcentajes else 'conteos'
+        ax.set_title(f'TEST reservado — {ganador.upper()}\nUmbral {umbral:.3f} | {unidad}')
+        fig.colorbar(im, ax=ax)
+        fig.tight_layout()
+        fig.savefig(salida / archivo, dpi=150)
+        plt.close(fig)
+    LOG.info('Matrices y métricas TEST exportadas a %s', salida)
+    LOG.info('ETAPA 8 concluida. TEST evaluado una vez con el ganador congelado; sin reajuste.')
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument('--config', default=str(Path(__file__).resolve().parent / 'configuracion.json'))
@@ -823,6 +964,9 @@ def main(argv=None):
     graficos(salida, train, info, tabla_metricas, ganador)
 
     LOG.info('Pipeline concluido. Modelo final entrenado y CV finalizada. TEST conservado para el futuro.')
+
+    # NUEVO: después de concluir íntegramente el flujo original, recuperar y evaluar TEST.
+    evaluar_test_reservado(pipe, ganador, train, nums, cats, cfg, salida, info)
 
 
 if __name__ == '__main__':

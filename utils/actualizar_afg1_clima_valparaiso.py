@@ -1,4 +1,4 @@
-"""Integra NASA mensual con INE-CONAF, solo Valparaíso 2015-2024.
+"""Integra NASA mensual con INE-CONAF, solo Valparaíso continental 2015-2024.
 Conserva las llaves, el objetivo y los valores INE existentes; solo completa nulos.
 """
 from pathlib import Path
@@ -30,6 +30,15 @@ def nombre_normalizado(v):
     return re.sub(r"[^a-z0-9]+", " ", "".join(c for c in v if not unicodedata.combining(c))).strip()
 
 
+# Alcance territorial del modelo: se excluyen las dos comunas insulares.
+# Los alias son explícitos; la normalización existente absorbe tildes,
+# mayúsculas, espacios y signos. Juan Fernadez es una variante histórica.
+COMUNAS_INSULARES = frozenset({
+    "isla de pascua", "isla pascua", "rapa nui",
+    "juan fernandez", "juan fernadez",
+})
+
+
 def ejecutar():
     for ruta in (BASE, CLIMA):
         if not ruta.is_file():
@@ -49,6 +58,10 @@ def ejecutar():
 
     base = base.loc[base["region"].map(nombre_normalizado).isin(["valparaiso", "region de valparaiso"])
                     & base["año"].between(2015, 2024)].copy().reset_index(drop=True)
+    excluidas = base["comuna"].map(nombre_normalizado).isin(COMUNAS_INSULARES)
+    detalle = base.loc[excluidas, "comuna"].value_counts().to_dict()
+    print(f"Exclusión territorial (comunas insulares): {int(excluidas.sum())} filas | {detalle}")
+    base = base.loc[~excluidas].copy().reset_index(drop=True)
     if base.empty or base[llaves + objetivo].isna().any().any() or base.duplicated(llaves).any():
         raise ValueError("Base Valparaíso vacía, llaves duplicadas o llaves/objetivo nulos")
     original = base.copy(deep=True)
